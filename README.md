@@ -17,6 +17,17 @@ Plugin WordPress maison pour synchroniser les articles et leurs champs ACF Pro e
   - Boutons d'action AJAX directe (**Synchroniser**, **Resynchroniser**, **Réessayer**) sans rechargement de page.
   - Action rapide au survol sous le titre de chaque article.
   - Action groupée (Bulk action) : sélection multiple d'articles pour synchronisation par lot.
+- **Redirection des copies vers l'original (depuis 0.8.0)** :
+  - La source envoie l'adresse publique de l'article publié (ex. `https://www.arkaic-concept.fr/blog/...`).
+  - Sur la cible, la copie reste publiée (elle apparaît dans le blog de la boutique) mais son adresse répond par une redirection 301 vers l'original : Google n'indexe qu'une seule version.
+  - Les copies redirigées sont retirées du sitemap Yoast de la cible.
+  - Une règle du plugin Redirection sur la même adresse reste prioritaire.
+  - Les copies reçues avant 0.8.0 sont redirigées dès leur prochaine resynchronisation.
+  - Seuls `www.arkaic-concept.fr` et `arkaic-concept.fr` sont acceptés comme destination (filtre `arkaic_sync_source_hosts` pour en ajouter).
+  - La copie est retrouvée par l'identifiant de l'original, plus seulement par son slug : changer le slug sur la source ne crée plus de doublon.
+  - Un article programmé envoie déjà son adresse définitive ; un article mis à la corbeille sur la source repasse en brouillon sur la cible.
+  - Pour ne pas rediriger un article, décocher sa synchronisation sur la source, et ne plus cliquer sur « Synchroniser » pour lui : ce bouton (et l'action groupée) recoche la synchronisation.
+  - **Ordre de mise à jour** : la cible d'abord, puis la source, puis resynchroniser les articles. Si la cible n'est pas à jour, la source l'affiche en erreur dans la colonne « Synchronisation ».
 - **Mises à jour automatiques intégrées dans WordPress** :
   - Le plugin se connecte directement aux releases GitHub de ce dépôt.
   - Les notifications de mise à jour s'affichent nativement dans le tableau de bord WordPress (*Tableau de bord > Mises à jour* et *Extensions*).

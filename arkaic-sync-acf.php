@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arkaic Sync ACF
  * Description: Pousse les articles cochés (champs ACF, images, catégories) vers un autre site WordPress.
- * Version: 0.7.0
+ * Version: 0.8.0
  *
  * À installer sur la source ET sur la cible, puis configurer dans Réglages > Arkaic Sync.
  * L'authentification utilise un jeton partagé (en-tête X-Arkaic-Token), pas l'en-tête Authorization
@@ -14,10 +14,10 @@
 
 defined( 'ABSPATH' ) || exit;
 
-const ARKAIC_SYNC_VERSION     = '0.7.0';
+const ARKAIC_SYNC_VERSION     = '0.8.0';
 const ARKAIC_SYNC_GITHUB_REPO = 'arkaicconcept/arkaic-sync-acf';
 const ARKAIC_SYNC_META        = '_arkaic_sync_enabled';
-const ARKAIC_SYNC_EXCLUDED    = array( '_edit_lock', '_edit_last', '_thumbnail_id', '_wp_old_slug', '_wp_old_date', '_encloseme', '_pingme' );
+const ARKAIC_SYNC_EXCLUDED    = array( '_edit_lock', '_edit_last', '_thumbnail_id', '_wp_old_slug', '_wp_old_date', '_encloseme', '_pingme', '_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_desired_post_slug' );
 
 /* ---------------------------------------------------------------------------
  * Réglages
@@ -218,6 +218,16 @@ function arkaic_sync_do_sync( $post_id ) {
 	} else {
 		$message = 'Synchronisé le ' . wp_date( 'd/m/Y H:i' ) . ' (article ' . $result['id'] . ', ' . $result['meta'] . ' champs envoyés)';
 		$type    = 'success';
+		// Une cible antérieure à 0.8.0 ne renvoie pas « redirect » : la copie n'est alors pas redirigée.
+		if ( arkaic_sync_public_url( $post ) && ! array_key_exists( 'redirect', $result ) ) {
+			$message .= ' ⚠ la cible ne redirige pas la copie : mettre à jour l\'extension sur la cible (0.8.0 ou plus)';
+			$type     = 'error';
+		} elseif ( arkaic_sync_public_url( $post ) && empty( $result['redirect'] ) ) {
+			$message .= ' ⚠ la cible a refusé l\'adresse ' . arkaic_sync_public_url( $post ) . ' (site non autorisé) : la copie ne redirige pas';
+			$type     = 'error';
+		} elseif ( ! empty( $result['redirect'] ) ) {
+			$message .= ', copie redirigée vers ' . $result['redirect'];
+		}
 	}
 	update_post_meta( $post_id, '_arkaic_sync_last', $message );
 	update_post_meta( $post_id, '_arkaic_sync_status', $type );
@@ -838,8 +848,37 @@ function arkaic_sync_push( $post ) {
 		'featured_media' => $featured,
 		'terms'          => $terms,
 		'meta'           => $meta,
+		// Adresse publique de l'original : la cible redirige sa copie vers elle (301).
+		'source_url'     => arkaic_sync_public_url( $post ),
+		// Identifiant stable de l'original : la copie est retrouvée même si son slug change.
+		'source_key'     => wp_parse_url( home_url(), PHP_URL_HOST ) . '#' . $post->ID,
 	) );
 }
+
+// Permalien public d'un article publié ou programmé (WordPress ne donne qu'un lien ?p= pour un article programmé).
+function arkaic_sync_public_url( $post ) {
+	if ( ! in_array( $post->post_status, array( 'publish', 'future' ), true ) ) {
+		return '';
+	}
+	$public              = clone $post;
+	$public->post_status = 'publish';
+	return untrailingslashit( get_permalink( $public ) );
+}
+
+// Article mis à la corbeille sur la source : sa copie repasse en brouillon (sinon elle redirigerait vers une page disparue).
+add_action( 'trashed_post', function ( $post_id ) {
+	$post = get_post( $post_id );
+	if ( ! $post || 'post' !== $post->post_type || ! arkaic_sync_configured() || ! get_post_meta( $post_id, ARKAIC_SYNC_META, true ) ) {
+		return;
+	}
+	$draft              = clone $post;
+	$draft->post_status = 'draft';
+	$draft->post_name   = get_post_meta( $post_id, '_wp_desired_post_slug', true ) ?: preg_replace( '/__trashed$/', '', $post->post_name );
+	$result             = arkaic_sync_push( $draft );
+	$message            = is_wp_error( $result ) ? 'Corbeille : copie non dépubliée (' . $result->get_error_message() . ')' : 'Corbeille : copie passée en brouillon le ' . wp_date( 'd/m/Y H:i' );
+	update_post_meta( $post_id, '_arkaic_sync_last', $message );
+	update_post_meta( $post_id, '_arkaic_sync_status', is_wp_error( $result ) ? 'error' : 'success' );
+} );
 
 /* ---------------------------------------------------------------------------
  * Cible : réception
@@ -1052,12 +1091,26 @@ function arkaic_sync_receive( WP_REST_Request $request ) {
 		$args['post_date']     = get_date_from_gmt( $data['date_gmt'] );
 	}
 
-	$existing = get_posts( array(
-		'name'        => $data['slug'],
-		'post_type'   => 'post',
-		'post_status' => 'any',
-		'numberposts' => 1,
-	) );
+	$source_key = isset( $data['source_key'] ) ? sanitize_text_field( $data['source_key'] ) : '';
+	$existing   = array();
+	if ( $source_key ) {
+		$existing = get_posts( array(
+			'post_type'   => 'post',
+			'post_status' => 'any',
+			'numberposts' => 1,
+			'meta_key'    => '_arkaic_sync_source_key',
+			'meta_value'  => $source_key,
+		) );
+	}
+	// Repli sur le slug : copies reçues avant 0.8.0.
+	if ( ! $existing ) {
+		$existing = get_posts( array(
+			'name'        => $data['slug'],
+			'post_type'   => 'post',
+			'post_status' => 'any',
+			'numberposts' => 1,
+		) );
+	}
 	if ( $existing ) {
 		$args['ID'] = $existing[0]->ID;
 	}
@@ -1103,9 +1156,77 @@ function arkaic_sync_receive( WP_REST_Request $request ) {
 	}
 
 	update_post_meta( $post_id, '_arkaic_sync_received', current_time( 'mysql' ) );
+	if ( $source_key ) {
+		update_post_meta( $post_id, '_arkaic_sync_source_key', $source_key );
+	}
 
-	return array( 'id' => $post_id, 'link' => get_permalink( $post_id ), 'meta' => count( $meta ) );
+	// Une source antérieure à 0.8.0 n'envoie pas source_url : on garde alors la redirection déjà enregistrée.
+	if ( array_key_exists( 'source_url', $data ) ) {
+		$source_url = arkaic_sync_valid_source_url( $data['source_url'] );
+		if ( $source_url ) {
+			update_post_meta( $post_id, '_arkaic_sync_source_url', $source_url );
+		} else {
+			delete_post_meta( $post_id, '_arkaic_sync_source_url' );
+		}
+	}
+
+	return array(
+		'id'       => $post_id,
+		'link'     => get_permalink( $post_id ),
+		'meta'     => count( $meta ),
+		'redirect' => get_post_meta( $post_id, '_arkaic_sync_source_url', true ),
+	);
 }
+
+// Sites vers lesquels une copie peut rediriger (filtre arkaic_sync_source_hosts pour en ajouter).
+function arkaic_sync_source_hosts() {
+	return (array) apply_filters( 'arkaic_sync_source_hosts', array( 'www.arkaic-concept.fr', 'arkaic-concept.fr' ) );
+}
+
+// URL http(s) valide sur un site autorisé, sinon chaîne vide (pas de redirection ouverte si le jeton fuit).
+function arkaic_sync_valid_source_url( $url ) {
+	$url = esc_url_raw( trim( (string) $url ), array( 'http', 'https' ) );
+	if ( ! $url || ! wp_http_validate_url( $url ) ) {
+		return '';
+	}
+	$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+	$home = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
+	return ( $host !== $home && in_array( $host, arkaic_sync_source_hosts(), true ) ) ? $url : '';
+}
+
+add_filter( 'allowed_redirect_hosts', function ( $hosts ) {
+	return array_merge( (array) $hosts, arkaic_sync_source_hosts() );
+} );
+
+// Copie reçue : redirection 301 vers l'original, pour qu'un seul des deux sites soit indexé.
+add_action( 'template_redirect', function () {
+	if ( ! is_singular( 'post' ) || is_preview() ) {
+		return;
+	}
+	// Hôte retiré de la liste depuis l'enregistrement : pas de redirection plutôt qu'un renvoi vers l'administration.
+	$url = wp_validate_redirect( get_post_meta( get_queried_object_id(), '_arkaic_sync_source_url', true ), '' );
+	if ( $url ) {
+		wp_safe_redirect( $url, 301, 'Arkaic Sync' );
+		exit;
+	}
+}, 1 );
+
+// Les copies redirigées sortent du sitemap Yoast.
+add_filter( 'wpseo_exclude_from_sitemap_by_post_ids', function ( $ids ) {
+	static $copies = null;
+	if ( null !== $copies ) {
+		return array_merge( (array) $ids, $copies );
+	}
+	$copies = get_posts( array(
+		'post_type'      => 'post',
+		'post_status'    => 'publish',
+		'meta_key'       => '_arkaic_sync_source_url',
+		'fields'         => 'ids',
+		'posts_per_page' => -1,
+		'no_found_rows'  => true,
+	) );
+	return array_merge( (array) $ids, $copies );
+} );
 
 /* ---------------------------------------------------------------------------
  * Mises à jour automatiques depuis GitHub
